@@ -43,15 +43,19 @@ class CameraGestureService : LifecycleService() {
         if (Build.VERSION.SDK_INT >= 29) startForeground(1, n, ServiceInfo.FOREGROUND_SERVICE_TYPE_CAMERA)
         else startForeground(1, n)
 
-        val opts = HandLandmarker.HandLandmarkerOptions.builder()
-            .setBaseOptions(BaseOptions.builder().setModelAssetPath("hand_landmarker.task").build())
-            .setNumHands(1)
-            .setRunningMode(RunningMode.LIVE_STREAM)
-            .setResultListener { r, _ -> onResult(r) }
-            .setErrorListener { }
-            .build()
-        landmarker = HandLandmarker.createFromOptions(this, opts)
-        startCamera()
+        try {
+            val opts = HandLandmarker.HandLandmarkerOptions.builder()
+                .setBaseOptions(BaseOptions.builder().setModelAssetPath("hand_landmarker.task").build())
+                .setNumHands(1)
+                .setRunningMode(RunningMode.LIVE_STREAM)
+                .setResultListener { r, _ -> onResult(r) }
+                .setErrorListener { }
+                .build()
+            landmarker = HandLandmarker.createFromOptions(this, opts)
+            startCamera()
+        } catch (e: Throwable) {
+            nm.notify(1, buildNotif("Error: " + (e.message ?: e.javaClass.simpleName)))
+        }
     }
 
 
@@ -89,14 +93,21 @@ class CameraGestureService : LifecycleService() {
                 .setOutputImageFormat(ImageAnalysis.OUTPUT_IMAGE_FORMAT_RGBA_8888)
                 .build()
             analysis.setAnalyzer(exec) { proxy ->
-                val bmp = proxy.toBitmap()
-                val m = Matrix().apply { postRotate(proxy.imageInfo.rotationDegrees.toFloat()) }
-                val rot = Bitmap.createBitmap(bmp, 0, 0, bmp.width, bmp.height, m, true)
-                proxy.close()
-                landmarker?.detectAsync(BitmapImageBuilder(rot).build(), SystemClock.uptimeMillis())
+                try {
+                    val bmp = proxy.toBitmap()
+                    val m = Matrix().apply { postRotate(proxy.imageInfo.rotationDegrees.toFloat()) }
+                    val rot = Bitmap.createBitmap(bmp, 0, 0, bmp.width, bmp.height, m, true)
+                    landmarker?.detectAsync(BitmapImageBuilder(rot).build(), SystemClock.uptimeMillis())
+                } catch (e: Throwable) {
+                } finally { proxy.close() }
             }
-            val p = f.get(); p.unbindAll()
-            p.bindToLifecycle(this, CameraSelector.DEFAULT_FRONT_CAMERA, analysis)
+            try {
+                val p = f.get(); p.unbindAll()
+                p.bindToLifecycle(this, CameraSelector.DEFAULT_FRONT_CAMERA, analysis)
+                getSystemService(NotificationManager::class.java).notify(1, buildNotif("Camera on. Show your hand"))
+            } catch (e: Throwable) {
+                getSystemService(NotificationManager::class.java).notify(1, buildNotif("Camera error: " + (e.message ?: e.javaClass.simpleName)))
+            }
         }, ContextCompat.getMainExecutor(this))
     }
 

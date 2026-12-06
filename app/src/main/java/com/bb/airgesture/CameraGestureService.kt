@@ -91,7 +91,7 @@ class CameraGestureService : LifecycleService() {
         val f = ProcessCameraProvider.getInstance(this)
         f.addListener({
             val analysis = ImageAnalysis.Builder()
-                .setTargetResolution(android.util.Size(640, 480))
+                .setTargetResolution(android.util.Size(320, 240))
                 .setBackpressureStrategy(ImageAnalysis.STRATEGY_KEEP_ONLY_LATEST)
                 .setOutputImageFormat(ImageAnalysis.OUTPUT_IMAGE_FORMAT_RGBA_8888)
                 .build()
@@ -117,6 +117,10 @@ class CameraGestureService : LifecycleService() {
     private var raw = 0
     private var rawCount = 0
     private var ignoreUntil = 0L
+    private var lastDbg = 0L
+    private var lastEvent = "-"
+    private var frames = 0
+    private var fpsBase = 0L
 
     private fun onResult(r: HandLandmarkerResult) {
         val now = SystemClock.uptimeMillis()
@@ -126,6 +130,7 @@ class CameraGestureService : LifecycleService() {
             if (mode != -1) { mode = -1; hist.clear(); baseRatio = -1f; raw = -1; rawCount = 0; nm.notify(1, buildNotif("No hand")) }
             return
         }
+        frames++
         val l = hands[0]
         fun d(a: Int, b: Int) = hypot(l[a].x() - l[b].x(), l[a].y() - l[b].y())
         fun ext(t: Int, p: Int) = d(0, t) > d(0, p) * 1.1f
@@ -133,10 +138,20 @@ class CameraGestureService : LifecycleService() {
         val size = d(0, 9).coerceAtLeast(0.02f)
         val thumbUp = (l[3].y() - l[4].y()) / size > 0.15f && d(0, 4) > d(0, 3) * 1.05f &&
                 l[4].y() < l[8].y() && l[4].y() < l[12].y() && !idx && !mid && !ring && !pin
+        val ringLow = d(0, 16) < d(0, 12) * 0.9f
+        val pinLow = d(0, 20) < d(0, 12) * 0.9f
+        val twoFingers = idx && mid && ringLow && pinLow
         val rawMode = when {
             thumbUp -> 1
-            idx && mid && !ring && !pin -> 3
+            twoFingers -> 3
+            mode == 3 && idx && mid -> 3
             else -> 2
+        }
+        if (now - lastDbg > 600) {
+            val fps = frames * 1000 / (now - fpsBase).coerceAtLeast(1)
+            frames = 0; fpsBase = now; lastDbg = now
+            nm.notify(1, buildNotif(label(mode) + " | last: " + lastEvent + " | " + fps + "fps [I" + (if (idx) 1 else 0) + " M" + (if (mid) 1 else 0) +
+                " R" + (if (ringLow) 0 else 1) + " P" + (if (pinLow) 0 else 1) + "]"))
         }
         if (rawMode == raw) rawCount++ else { raw = rawMode; rawCount = 1 }
         if (rawCount >= 3 && raw != mode) {
@@ -147,20 +162,20 @@ class CameraGestureService : LifecycleService() {
         val invert = getSharedPreferences("p", 0).getBoolean("invert", false)
         when (mode) {
             1 -> if (now - thumbSince > 450 && now - lastAct > 1200) {
-                lastAct = now; svc.doubleTap(); nm.notify(1, buildNotif("👍 Like sent"))
+                lastAct = now; svc.doubleTap(); lastEvent = "👍 Like"; nm.notify(1, buildNotif(lastEvent))
             }
             2 -> {
                 val cy = (l[0].y() + l[5].y() + l[9].y() + l[13].y() + l[17].y()) / 5f
                 val cx = (l[0].x() + l[5].x() + l[9].x() + l[13].x() + l[17].x()) / 5f
                 hist.addLast(Triple(now, cx, cy))
-                while (hist.isNotEmpty() && now - hist.first().first > 250) hist.removeFirst()
-                if (hist.size >= 3 && now > ignoreUntil) {
+                while (hist.isNotEmpty() && now - hist.first().first > 400) hist.removeFirst()
+                if (hist.size >= 2 && now > ignoreUntil) {
                     val dy = (cy - hist.first().third) / size
                     val dx = (cx - hist.first().second) / size
-                    if (abs(dy) > 0.35f && abs(dy) > abs(dx) * 1.5f) {
+                    if (abs(dy) > 0.28f && abs(dy) > abs(dx) * 1.5f) {
                         ignoreUntil = now + 700; hist.clear()
                         svc.swipe((dy < 0) != invert)
-                        nm.notify(1, buildNotif(if (dy < 0) "⬆ Up" else "⬇ Down"))
+                        lastEvent = if (dy < 0) "⬆ Up" else "⬇ Down"; nm.notify(1, buildNotif(lastEvent))
                     }
                 }
             }
@@ -168,8 +183,8 @@ class CameraGestureService : LifecycleService() {
                 val ratio = d(8, 12) / size
                 if (baseRatio < 0) baseRatio = ratio
                 else if (now - lastAct > 500) {
-                    if (ratio > baseRatio * 1.25f) { lastAct = now; svc.pinch(true); baseRatio = ratio; nm.notify(1, buildNotif("➕ Zoom in")) }
-                    else if (ratio < baseRatio * 0.8f) { lastAct = now; svc.pinch(false); baseRatio = ratio; nm.notify(1, buildNotif("➖ Zoom out")) }
+                    if (ratio > baseRatio * 1.25f) { lastAct = now; svc.pinch(true); baseRatio = ratio; lastEvent = "➕ Zoom in"; nm.notify(1, buildNotif(lastEvent)) }
+                    else if (ratio < baseRatio * 0.8f) { lastAct = now; svc.pinch(false); baseRatio = ratio; lastEvent = "➖ Zoom out"; nm.notify(1, buildNotif(lastEvent)) }
                 }
             }
         }

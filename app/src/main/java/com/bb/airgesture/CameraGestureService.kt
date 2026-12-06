@@ -39,13 +39,7 @@ class CameraGestureService : LifecycleService() {
         super.onCreate()
         val nm = getSystemService(NotificationManager::class.java)
         nm.createNotificationChannel(NotificationChannel("g", "Gesture control", NotificationManager.IMPORTANCE_LOW))
-        val stop = android.app.PendingIntent.getService(this, 0,
-            Intent(this, CameraGestureService::class.java).setAction(ACTION_STOP),
-            android.app.PendingIntent.FLAG_IMMUTABLE)
-        val n: Notification = NotificationCompat.Builder(this, "g")
-            .setSmallIcon(android.R.drawable.ic_menu_camera)
-            .setContentTitle("Air Gesture is watching your hand")
-            .addAction(0, "Stop", stop).setOngoing(true).build()
+        val n = buildNotif("Starting…")
         if (Build.VERSION.SDK_INT >= 29) startForeground(1, n, ServiceInfo.FOREGROUND_SERVICE_TYPE_CAMERA)
         else startForeground(1, n)
 
@@ -58,6 +52,22 @@ class CameraGestureService : LifecycleService() {
             .build()
         landmarker = HandLandmarker.createFromOptions(this, opts)
         startCamera()
+    }
+
+
+    private fun buildNotif(text: String): Notification {
+        val stop = android.app.PendingIntent.getService(this, 0,
+            Intent(this, CameraGestureService::class.java).setAction(ACTION_STOP),
+            android.app.PendingIntent.FLAG_IMMUTABLE)
+        return NotificationCompat.Builder(this, "g")
+            .setSmallIcon(android.R.drawable.ic_menu_camera)
+            .setContentTitle("Air Gesture")
+            .setContentText(text)
+            .addAction(0, "Stop", stop).setOngoing(true).setOnlyAlertOnce(true).build()
+    }
+
+    private fun label(m: Int) = when (m) {
+        1 -> "👍 Thumbs up"; 2 -> "☝ One finger"; 3 -> "✌ Two fingers"; else -> "Hand seen, no gesture"
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
@@ -74,6 +84,7 @@ class CameraGestureService : LifecycleService() {
         val f = ProcessCameraProvider.getInstance(this)
         f.addListener({
             val analysis = ImageAnalysis.Builder()
+                .setTargetResolution(android.util.Size(320, 240))
                 .setBackpressureStrategy(ImageAnalysis.STRATEGY_KEEP_ONLY_LATEST)
                 .setOutputImageFormat(ImageAnalysis.OUTPUT_IMAGE_FORMAT_RGBA_8888)
                 .build()
@@ -89,42 +100,54 @@ class CameraGestureService : LifecycleService() {
         }, ContextCompat.getMainExecutor(this))
     }
 
+    private var raw = 0
+    private var rawCount = 0
+    private var ignoreUntil = 0L
+
     private fun onResult(r: HandLandmarkerResult) {
         val now = SystemClock.uptimeMillis()
         val hands = r.landmarks()
-        if (hands.isEmpty()) { mode = 0; hist.clear(); baseRatio = -1f; return }
+        val nm = getSystemService(NotificationManager::class.java)
+        if (hands.isEmpty()) {
+            if (mode != -1) { mode = -1; hist.clear(); baseRatio = -1f; raw = -1; rawCount = 0; nm.notify(1, buildNotif("No hand")) }
+            return
+        }
         val l = hands[0]
-        fun up(t: Int, p: Int) = l[t].y() < l[p].y() - 0.015f
         fun d(a: Int, b: Int) = hypot(l[a].x() - l[b].x(), l[a].y() - l[b].y())
-        val idx = up(8, 6); val mid = up(12, 10); val ring = up(16, 14); val pin = up(20, 18)
-        val thumbUp = l[4].y() < l[3].y() && l[3].y() < l[2].y() && l[4].y() < l[5].y() - 0.04f &&
-                !idx && !mid && !ring && !pin
-        val newMode = when {
+        fun ext(t: Int, p: Int) = d(0, t) > d(0, p) * 1.1f
+        val idx = ext(8, 6); val mid = ext(12, 10); val ring = ext(16, 14); val pin = ext(20, 18)
+        val thumbUp = l[4].y() < l[3].y() && l[4].y() < l[5].y() - 0.03f && !idx && !mid && !ring && !pin
+        val rawMode = when {
             thumbUp -> 1
             idx && !mid && !ring && !pin -> 2
             idx && mid && !ring && !pin -> 3
             else -> 0
         }
-        if (newMode != mode) { mode = newMode; hist.clear(); thumbSince = now; baseRatio = -1f }
+        if (rawMode == raw) rawCount++ else { raw = rawMode; rawCount = 1 }
+        if (rawCount >= 3 && raw != mode) {
+            mode = raw; hist.clear(); thumbSince = now; baseRatio = -1f
+            nm.notify(1, buildNotif(label(mode)))
+        }
         val svc = GestureAccessibilityService.instance ?: return
         val invert = getSharedPreferences("p", 0).getBoolean("invert", false)
+        val size = d(0, 9).coerceAtLeast(0.02f)
         when (mode) {
-            1 -> if (now - thumbSince > 500 && now - lastAct > 1500) { lastAct = now; svc.doubleTap() }
+            1 -> if (now - thumbSince > 450 && now - lastAct > 1200) { lastAct = now; svc.doubleTap() }
             2 -> {
                 hist.addLast(now to l[8].y())
-                while (hist.isNotEmpty() && now - hist.first().first > 350) hist.removeFirst()
-                val dy = l[8].y() - hist.first().second
-                if (now - lastAct > 1000 && abs(dy) > 0.12f) {
-                    lastAct = now; hist.clear()
+                while (hist.isNotEmpty() && now - hist.first().first > 300) hist.removeFirst()
+                val dy = (l[8].y() - hist.first().second) / size
+                if (now > ignoreUntil && abs(dy) > 0.3f) {
+                    ignoreUntil = now + 700; hist.clear()
                     svc.swipe((dy < 0) != invert)
                 }
             }
             3 -> {
-                val ratio = d(8, 12) / d(0, 9).coerceAtLeast(0.01f)
+                val ratio = d(8, 12) / size
                 if (baseRatio < 0) baseRatio = ratio
-                else if (now - lastAct > 800) {
-                    if (ratio > baseRatio * 1.4f) { lastAct = now; svc.pinch(true); baseRatio = ratio }
-                    else if (ratio < baseRatio * 0.65f) { lastAct = now; svc.pinch(false); baseRatio = ratio }
+                else if (now - lastAct > 600) {
+                    if (ratio > baseRatio * 1.3f) { lastAct = now; svc.pinch(true); baseRatio = ratio }
+                    else if (ratio < baseRatio * 0.75f) { lastAct = now; svc.pinch(false); baseRatio = ratio }
                 }
             }
         }

@@ -33,7 +33,7 @@ class CameraGestureService : LifecycleService() {
     private var lastAct = 0L
     private var thumbSince = 0L
     private var baseRatio = -1f
-    private val hist = ArrayDeque<Pair<Long, Float>>()
+    private val hist = ArrayDeque<Triple<Long, Float, Float>>()
 
     override fun onCreate() {
         super.onCreate()
@@ -47,6 +47,9 @@ class CameraGestureService : LifecycleService() {
             val opts = HandLandmarker.HandLandmarkerOptions.builder()
                 .setBaseOptions(BaseOptions.builder().setModelAssetPath("hand_landmarker.task").build())
                 .setNumHands(1)
+                .setMinHandDetectionConfidence(0.3f)
+                .setMinHandPresenceConfidence(0.3f)
+                .setMinTrackingConfidence(0.3f)
                 .setRunningMode(RunningMode.LIVE_STREAM)
                 .setResultListener { r, _ -> onResult(r) }
                 .setErrorListener { }
@@ -71,7 +74,7 @@ class CameraGestureService : LifecycleService() {
     }
 
     private fun label(m: Int) = when (m) {
-        1 -> "👍 Thumbs up"; 2 -> "☝ One finger"; 3 -> "✌ Two fingers"; else -> "Hand seen, no gesture"
+        1 -> "👍 Thumbs up"; 2 -> "↕ Move hand up/down to scroll"; 3 -> "✌ Spread/close two fingers to zoom"; else -> "Hand seen"
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
@@ -88,7 +91,7 @@ class CameraGestureService : LifecycleService() {
         val f = ProcessCameraProvider.getInstance(this)
         f.addListener({
             val analysis = ImageAnalysis.Builder()
-                .setTargetResolution(android.util.Size(320, 240))
+                .setTargetResolution(android.util.Size(640, 480))
                 .setBackpressureStrategy(ImageAnalysis.STRATEGY_KEEP_ONLY_LATEST)
                 .setOutputImageFormat(ImageAnalysis.OUTPUT_IMAGE_FORMAT_RGBA_8888)
                 .build()
@@ -127,38 +130,46 @@ class CameraGestureService : LifecycleService() {
         fun d(a: Int, b: Int) = hypot(l[a].x() - l[b].x(), l[a].y() - l[b].y())
         fun ext(t: Int, p: Int) = d(0, t) > d(0, p) * 1.1f
         val idx = ext(8, 6); val mid = ext(12, 10); val ring = ext(16, 14); val pin = ext(20, 18)
-        val thumbUp = l[4].y() < l[3].y() && l[4].y() < l[5].y() - 0.03f && !idx && !mid && !ring && !pin
+        val size = d(0, 9).coerceAtLeast(0.02f)
+        val thumbUp = (l[3].y() - l[4].y()) / size > 0.15f && d(0, 4) > d(0, 3) * 1.05f &&
+                l[4].y() < l[8].y() && l[4].y() < l[12].y() && !idx && !mid && !ring && !pin
         val rawMode = when {
             thumbUp -> 1
-            idx && !mid && !ring && !pin -> 2
             idx && mid && !ring && !pin -> 3
-            else -> 0
+            else -> 2
         }
         if (rawMode == raw) rawCount++ else { raw = rawMode; rawCount = 1 }
         if (rawCount >= 3 && raw != mode) {
-            mode = raw; hist.clear(); thumbSince = now; baseRatio = -1f
+            mode = raw; hist.clear(); thumbSince = now; baseRatio = -1f; ignoreUntil = now + 250
             nm.notify(1, buildNotif(label(mode)))
         }
         val svc = GestureAccessibilityService.instance ?: return
         val invert = getSharedPreferences("p", 0).getBoolean("invert", false)
-        val size = d(0, 9).coerceAtLeast(0.02f)
         when (mode) {
-            1 -> if (now - thumbSince > 450 && now - lastAct > 1200) { lastAct = now; svc.doubleTap() }
+            1 -> if (now - thumbSince > 450 && now - lastAct > 1200) {
+                lastAct = now; svc.doubleTap(); nm.notify(1, buildNotif("👍 Like sent"))
+            }
             2 -> {
-                hist.addLast(now to l[8].y())
-                while (hist.isNotEmpty() && now - hist.first().first > 300) hist.removeFirst()
-                val dy = (l[8].y() - hist.first().second) / size
-                if (now > ignoreUntil && abs(dy) > 0.3f) {
-                    ignoreUntil = now + 700; hist.clear()
-                    svc.swipe((dy < 0) != invert)
+                val cy = (l[0].y() + l[5].y() + l[9].y() + l[13].y() + l[17].y()) / 5f
+                val cx = (l[0].x() + l[5].x() + l[9].x() + l[13].x() + l[17].x()) / 5f
+                hist.addLast(Triple(now, cx, cy))
+                while (hist.isNotEmpty() && now - hist.first().first > 250) hist.removeFirst()
+                if (hist.size >= 3 && now > ignoreUntil) {
+                    val dy = (cy - hist.first().third) / size
+                    val dx = (cx - hist.first().second) / size
+                    if (abs(dy) > 0.35f && abs(dy) > abs(dx) * 1.5f) {
+                        ignoreUntil = now + 700; hist.clear()
+                        svc.swipe((dy < 0) != invert)
+                        nm.notify(1, buildNotif(if (dy < 0) "⬆ Up" else "⬇ Down"))
+                    }
                 }
             }
             3 -> {
                 val ratio = d(8, 12) / size
                 if (baseRatio < 0) baseRatio = ratio
-                else if (now - lastAct > 600) {
-                    if (ratio > baseRatio * 1.3f) { lastAct = now; svc.pinch(true); baseRatio = ratio }
-                    else if (ratio < baseRatio * 0.75f) { lastAct = now; svc.pinch(false); baseRatio = ratio }
+                else if (now - lastAct > 500) {
+                    if (ratio > baseRatio * 1.25f) { lastAct = now; svc.pinch(true); baseRatio = ratio; nm.notify(1, buildNotif("➕ Zoom in")) }
+                    else if (ratio < baseRatio * 0.8f) { lastAct = now; svc.pinch(false); baseRatio = ratio; nm.notify(1, buildNotif("➖ Zoom out")) }
                 }
             }
         }
